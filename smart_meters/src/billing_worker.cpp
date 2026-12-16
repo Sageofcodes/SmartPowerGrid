@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -14,6 +15,27 @@
 namespace {
 
 constexpr std::size_t READER_STACK_SIZE_BYTES = 2U * 1024U * 1024U; // 2 MB
+
+// Signal-safe shutdown flag set only by the SIGINT handler.
+volatile sig_atomic_t g_shutdown_requested = 0;
+
+void handle_sigint(int /*sig*/) {
+    g_shutdown_requested = 1;
+}
+
+bool install_sigint_handler() {
+    struct sigaction sa {};
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    // Keep SA_RESTART disabled so SIGINT interrupts blocking open/read in
+    // meter_reader_thread with EINTR.
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, nullptr) == -1) {
+        std::perror("billing_worker sigaction SIGINT");
+        return false;
+    }
+    return true;
+}
 
 // Shared synchronization state between Thread 1 (Meter Reader) and
 // Thread 2 (Billing Processor).
@@ -84,7 +106,7 @@ bool parse_and_enqueue_line(BillingSharedState &state, const std::string &line) 
     return enqueue_record(state, rec);
 }
 
-// Signal to the billing processor that the reader has finished (EOF or error).
+// Signal to the billing processor that the reader has finished (EOF, SIGINT, or error).
 // Uses atomic flags so completion is always visible even without queue_mutex.
 // If sem_post() fails here, marks sem_fatal so main() executes a fatal-error
 // shutdown (cancelling billing_processor at its sem_wait() cancellation point).
@@ -105,15 +127,30 @@ bool signal_reader_finished(BillingSharedState &state, bool reader_succeeded) {
 }
 
 // Thread 1 (Meter Reader):
-// Opens /tmp/grid_meters.fifo, reads meter records until EOF, parses them,
-// pushes valid records into the shared queue, and notifies Thread 2 via sem_post().
+// Unblocks SIGINT so process-directed SIGINT interrupts blocking FIFO I/O here,
+// reads meter records until EOF or SIGINT, parses them, pushes valid records
+// into the shared queue, and notifies Thread 2 via sem_post().
 void *meter_reader_thread(void *arg) {
     auto *state = static_cast<BillingSharedState *>(arg);
     bool ok = true;
 
+    sigset_t sigint_set;
+    sigemptyset(&sigint_set);
+    sigaddset(&sigint_set, SIGINT);
+    int mask_rc = pthread_sigmask(SIG_UNBLOCK, &sigint_set, nullptr);
+    if (mask_rc != 0) {
+        print_pthread_error("pthread_sigmask(UNBLOCK SIGINT)", mask_rc);
+        signal_reader_finished(*state, false);
+        return nullptr;
+    }
+
     // Open the named FIFO for reading; blocks until meter_worker opens it for writing.
     int fifo_fd = -1;
-    while ((fifo_fd = open(GRID_METER_FIFO, O_RDONLY)) == -1) {
+    while (g_shutdown_requested == 0) {
+        fifo_fd = open(GRID_METER_FIFO, O_RDONLY);
+        if (fifo_fd != -1) {
+            break;
+        }
         if (errno == EINTR) {
             continue;
         }
@@ -122,11 +159,16 @@ void *meter_reader_thread(void *arg) {
         return nullptr;
     }
 
+    if (g_shutdown_requested != 0 && fifo_fd == -1) {
+        signal_reader_finished(*state, true);
+        return nullptr;
+    }
+
     char buffer[256];
     std::string pending;
 
-    // Read meter records from the FIFO until EOF, handling partial reads and EINTR.
-    while (true) {
+    // Read meter records from the FIFO until EOF or SIGINT, handling partial reads and EINTR.
+    while (g_shutdown_requested == 0) {
         ssize_t n = read(fifo_fd, buffer, sizeof(buffer));
         if (n < 0) {
             if (errno == EINTR) {
@@ -160,16 +202,19 @@ void *meter_reader_thread(void *arg) {
         }
     }
 
-    // Handle a trailing record if the stream ended without a final newline.
-    if (ok && !pending.empty()) {
+    // Handle a trailing record only on normal EOF (never parse a partial fragment on SIGINT).
+    if (ok && g_shutdown_requested == 0 && !pending.empty()) {
         if (!parse_and_enqueue_line(*state, pending)) {
             ok = false;
         }
     }
 
-    // Descriptor closure: close the FIFO read descriptor cleanly.
-    if (!close_fd(fifo_fd, "billing_worker close FIFO")) {
-        ok = false;
+    // Descriptor closure: close the FIFO read descriptor cleanly without double-closing.
+    if (fifo_fd != -1) {
+        if (!close_fd(fifo_fd, "billing_worker close FIFO")) {
+            ok = false;
+        }
+        fifo_fd = -1;
     }
 
     if (!signal_reader_finished(*state, ok)) {
@@ -180,7 +225,8 @@ void *meter_reader_thread(void *arg) {
 
 // Thread 2 (Billing Processor):
 // Waits on items_sem, pops records from the shared queue, calculates bills,
-// updates protected totals, prints invoices, and prints the final billing summary.
+// updates protected totals, prints invoices, and prints the final billing summary
+// after draining any already-queued records.
 void *billing_processor_thread(void *arg) {
     auto *state = static_cast<BillingSharedState *>(arg);
     bool ok = true;
@@ -339,6 +385,24 @@ int main() {
     // Data-flow direction:
     //   /tmp/grid_meters.fifo -> meter_reader_thread -> shared queue (items_sem)
     //   -> billing_processor_thread -> billing invoices & summary.
+
+    // SIGINT is inherited blocked from meter_controller during startup so it
+    // cannot terminate the process before install_sigint_handler() runs.
+    if (!install_sigint_handler()) {
+        return 1;
+    }
+
+    // Keep SIGINT blocked in main and billing_processor_thread (also safe when
+    // started standalone); meter_reader_thread is the only thread that unblocks
+    // SIGINT so FIFO I/O interrupts cleanly while queued records drain.
+    sigset_t sigint_set;
+    sigemptyset(&sigint_set);
+    sigaddset(&sigint_set, SIGINT);
+    int mask_rc = pthread_sigmask(SIG_BLOCK, &sigint_set, nullptr);
+    if (mask_rc != 0) {
+        print_pthread_error("pthread_sigmask(BLOCK SIGINT)", mask_rc);
+        return 1;
+    }
 
     BillingSharedState state {};
 
