@@ -1,5 +1,5 @@
 CXX      := g++
-CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -Iinclude
+CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -pthread -Iinclude
 
 BUILD_DIR := build
 SRC_DIR   := src
