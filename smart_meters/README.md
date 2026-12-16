@@ -1,13 +1,15 @@
 # Smart Meters & Billing Module
 
-This directory contains the **Smart Meters & Billing** module for the Smart Power Grid Controller semester project (Stage 4A IPC pipeline, Stage 4B multithreaded billing worker, and Stage 4C POSIX signal handling).
+This directory contains the **Smart Meters & Billing** module for the Smart Power Grid Controller semester project (Stage 4A IPC pipeline, Stage 4B multithreaded billing worker, Stage 4C POSIX signal handling, and Stage 4D CPU job scheduling simulation).
 
 ## Directory Structure
 
-- `include/` — Shared header (`meter_common.h`) defining the FIFO path, `MeterRecord`, record parser, and `EINTR`/shutdown-aware I/O helpers.
-- `src/` — C++17 implementations for `meter_controller`, `meter_worker`, and `billing_worker`.
-- `build/` — Compiled executables (`meter_controller`, `meter_worker`, `billing_worker`).
-- `README.md` — Module overview, architecture, synchronization, signal handling, and build/run instructions.
+- `include/` — Shared headers (`meter_common.h` for IPC/records/I/O, `meter_scheduler.h` for Stage 4D SRTF/HRRN scheduling interfaces).
+- `src/` — C++17 implementations for `meter_controller`, `meter_worker`, `billing_worker`, `meter_scheduler`, and `scheduler_benchmark`.
+- `scripts/` — Python plotting script (`plot_scheduling.py`) generating the SRTF vs. HRRN performance graph.
+- `results/` — Generated benchmark CSV (`scheduling_comparison.csv`) and comparison chart (`scheduling_comparison.png`).
+- `build/` — Compiled executables (`meter_controller`, `meter_worker`, `billing_worker`, `scheduler_benchmark`).
+- `README.md` — Module overview, architecture, synchronization, signal handling, scheduling algorithms, and build/run instructions.
 
 ## Architecture (Stages 4A, 4B & 4C)
 
@@ -41,6 +43,14 @@ All signal handlers installed via `sigaction()` (with `sa_flags = 0`, no `SA_RES
   - **`meter_worker`**: Stops reading new input, avoids forwarding any incomplete trailing line fragment so already-forwarded records remain valid, disables the `SIGALRM` timer, closes `STDIN_FILENO` and `fifo_fd` (if opened) once, and exits `0` (or `2` if `SIGINT` occurred before opening the FIFO).
   - **`billing_worker`**: Keeps `SIGINT` blocked in `main()` and `billing_processor_thread` via `pthread_sigmask()`, unblocking `SIGINT` in `meter_reader_thread` so blocking FIFO I/O interrupts promptly. On `SIGINT`, the reader stops accepting new FIFO input, closes `fifo_fd`, and notifies `billing_processor_thread`, which finishes processing already-queued records before both threads are joined and synchronization primitives are destroyed.
 
+## Scheduling Simulation (Stage 4D / M6)
+
+`meter_scheduler` provides a standalone CPU job-scheduling simulation module (`schedule_srtf()` and `schedule_hrrn()`) for meter/billing workloads (`MeterJob`). This simulates scheduling of meter/billing jobs in **simulated milliseconds (`1 tick = 1 ms`)** and is intentionally decoupled from the Linux OS kernel's scheduling of `meter_controller`, `meter_worker`, and `billing_worker` processes.
+
+- **SRTF (`schedule_srtf`)**: Preemptive scheduling that always executes the ready job (`arrival_time <= current_time`) with the smallest `remaining_time`. Ties break deterministically by earlier `arrival_time` (preserving the currently running job over a same-remaining-time arrival), then smaller `job_id`.
+- **HRRN (`schedule_hrrn`)**: Non-preemptive scheduling that selects the ready job maximizing `(Waiting Time + Burst Time) / Burst Time`, compared via exact 64-bit integer cross-multiplication. Ties break deterministically by earlier `arrival_time`, then smaller `job_id`.
+- **Benchmark & Graph**: `scheduler_benchmark` runs unit tests (empty, single job, simultaneous arrivals, equal bursts, SRTF preemption, HRRN aging selection, and input validation), prints sample comparison tables, and exports workload scaling results (`5, 10, 20, 40, 60, 80, 100` jobs generated deterministically with fixed seed `42`) to `results/scheduling_comparison.csv`. `scripts/plot_scheduling.py` renders `results/scheduling_comparison.png`.
+
 ## Build & Run
 
 From `/home/zero/SmartPowerGrid/smart_meters`:
@@ -48,7 +58,8 @@ From `/home/zero/SmartPowerGrid/smart_meters`:
 ```bash
 make clean
 make
-make run
+make run       # Runs the Stage 4A-4C IPC/pthread/signal pipeline
+make schedule  # Runs Stage 4D scheduler tests, benchmark CSV, and comparison PNG
 ```
 
 To test periodic `SIGALRM` snapshots and mid-stream `SIGINT` graceful shutdown:
