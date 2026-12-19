@@ -1,0 +1,21 @@
+# build output (never commit binaries)
+bin/
+build/
+*.o
+moc_*
+.qmake.stash
+qrc_*
+*/gui/Makefile
+generators/gui/generators_gui
+generators/gui/generator_worker
+distribution/gui/distribution_gui
+distribution/gui/feeder_worker
+smart_meters/gui/meter_dashboard
+integration/gui/grid_app
+integration/gui/generator_worker
+integration/gui/feeder_worker
+integration/gui/response_control
+integration/results/headless_meters.log
+# xv6 build output if a tree is kept here
+xv6/xv6-riscv/
+*.img
