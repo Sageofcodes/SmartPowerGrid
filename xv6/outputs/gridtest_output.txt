@@ -1,0 +1,26 @@
+xv6 kernel is booting
+
+init: starting sh
+$ gridtest
+Part 1: system call
+  PASS  new process starts unlimited (0)
+  PASS  setgridquota returns the stored budget
+  PASS  negative budget rejected
+  PASS  budget above the 10-tick period rejected
+  PASS  child inherits parent's budget across fork
+
+Part 2: same job alone, different budgets (period = 10 ticks)
+  budget      elapsed ticks
+  unlimited   14
+  5 / 10      23   (1.6x)
+  2 / 10      61   (4.3x)
+  PASS  budget 5/10 takes at least 1.5x longer
+  PASS  budget 2/10 takes at least 3x longer
+
+Part 3: unlimited job and budget-2 job together
+  finish order   budget      finished after (ticks)
+  1              unlimited   14
+  2              2 / 10      59
+  PASS  unlimited job finished first
+
+gridtest: ALL TESTS PASSED

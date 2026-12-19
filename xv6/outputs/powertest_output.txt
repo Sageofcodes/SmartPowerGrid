@@ -1,0 +1,27 @@
+xv6 kernel is booting
+
+init: starting sh
+$ powertest
+Part 1: system call
+  PASS  new process starts at default priority 5
+  PASS  setpowerprio returns the stored value
+  PASS  priority 0 rejected
+  PASS  priority 11 rejected
+  PASS  child inherits parent's priority across fork
+
+Part 2a: equal priorities (round robin, all finish together)
+  finish order   priority  finished after (ticks)
+  1              5         41
+  2              5         41
+  3              5         42
+  4              5         42
+
+Part 2b: priorities 9,7,3,1 forked in that order
+  finish order   priority  finished after (ticks)
+  1              1         11
+  2              3         21
+  3              7         32
+  4              9         42
+  PASS  finished highest priority first (1, 3, 7, 9)
+
+powertest: ALL TESTS PASSED
