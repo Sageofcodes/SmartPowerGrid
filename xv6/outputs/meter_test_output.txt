@@ -1,0 +1,13 @@
+$ meter_test
+=== Smart Power Grid Meter Test ===
+PASS: setmeterid(-1) returned -1
+PASS: setmeterid(64) returned -1
+PASS: getmeterusage(-1) returned (uint64)-1
+PASS: getmeterusage(64) returned (uint64)-1
+Meter 1 initial usage: 0 ticks
+Meter 1 updated usage: 10 ticks
+PASS: meter 1 usage increased (0 -> 10)
+Meter 2 usage before fork: 0 ticks
+Meter 2 usage after child exit: 10 ticks
+PASS: child inherited meter 2 and contributed (0 -> 10)
+ALL METER TESTS PASSED
