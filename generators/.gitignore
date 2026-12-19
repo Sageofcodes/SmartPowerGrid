@@ -1,0 +1,7 @@
+bin/
+gui/Makefile
+gui/*.o
+gui/moc_*
+gui/.qmake.stash
+gui/generators_gui
+gui/generator_worker
