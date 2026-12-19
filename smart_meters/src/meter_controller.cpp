@@ -4,7 +4,10 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
@@ -37,8 +40,21 @@ bool install_sigint_handler() {
     return true;
 }
 
-// Resolve an executable located in the same directory as argv[0].
+// Resolve an executable located in the same directory as this program.
+// /proc/self/exe is used first because argv[0] may be a bare name (when the
+// controller is started through PATH or by another program); argv[0] is the
+// fallback.
 std::string resolve_sibling_exe(const char *self_path, const char *exe_name) {
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        std::string dir(exe);
+        std::size_t cut = dir.find_last_of('/');
+        if (cut != std::string::npos) {
+            return dir.substr(0, cut + 1) + exe_name;
+        }
+    }
     std::string path(self_path);
     std::size_t slash = path.find_last_of('/');
     if (slash == std::string::npos) {
@@ -210,8 +226,17 @@ bool wait_for_children(pid_t meter_pid, pid_t billing_pid,
                         notify_ok = false;
                     }
                 }
-            } else if (!meter_status_ok && !billing_done) {
-                signal_child(billing_pid, SIGTERM, "kill billing_worker");
+            } else if (!meter_status_ok && !billing_done && !billing_notified) {
+                // meter_worker failed (e.g. killed). Use billing_worker's own
+                // graceful SIGINT path instead of SIGTERM: it stops reading,
+                // bills every record already queued and exits 0. SIGINT also
+                // unblocks it if it is still waiting in open() on the FIFO.
+                billing_notified = true;
+                std::printf("[controller] meter_worker failed; sending SIGINT to billing_worker\n");
+                std::fflush(stdout);
+                if (!signal_child(billing_pid, SIGINT, "signal billing_worker SIGINT")) {
+                    notify_ok = false;
+                }
             }
         } else if (finished == billing_pid) {
             billing_done = true;
@@ -258,24 +283,310 @@ bool sleep_interruptible_ms(long delay_ms) {
     return true;
 }
 
-bool parse_delay_arg(int argc, char *argv[], long &delay_ms) {
-    delay_ms = 0;
-    if (argc == 1) {
-        return true;
+struct Options {
+    long delay_ms = 0;          // one-shot mode: delay between sample readings
+    bool continuous = false;    // integrated mode: generate readings until SIGINT
+    long interval_ms = 1000;    // continuous mode: one round of readings per interval
+    double scale = 1.0;         // continuous mode: demand scale (changeable at runtime)
+};
+
+bool parse_long_arg(const char *text, long &out, long min_value) {
+    char *endptr = nullptr;
+    errno = 0;
+    long val = std::strtol(text, &endptr, 10);
+    if (errno != 0 || endptr == text || *endptr != '\0' || val < min_value) {
+        return false;
     }
-    if (argc == 3 && std::strcmp(argv[1], "--delay-ms") == 0) {
-        char *endptr = nullptr;
-        errno = 0;
-        long val = std::strtol(argv[2], &endptr, 10);
-        if (errno != 0 || endptr == argv[2] || *endptr != '\0' || val < 0) {
-            std::fprintf(stderr, "[controller] Invalid --delay-ms value: %s\n", argv[2]);
+    out = val;
+    return true;
+}
+
+bool parse_args(int argc, char *argv[], Options &opt) {
+    for (int i = 1; i < argc; i++) {
+        const bool has_value = i + 1 < argc;
+        if (std::strcmp(argv[i], "--delay-ms") == 0 && has_value) {
+            if (!parse_long_arg(argv[++i], opt.delay_ms, 0)) {
+                std::fprintf(stderr, "[controller] Invalid --delay-ms value: %s\n", argv[i]);
+                return false;
+            }
+        } else if (std::strcmp(argv[i], "--interval-ms") == 0 && has_value) {
+            if (!parse_long_arg(argv[++i], opt.interval_ms, 50)) {
+                std::fprintf(stderr, "[controller] Invalid --interval-ms value: %s\n", argv[i]);
+                return false;
+            }
+        } else if (std::strcmp(argv[i], "--scale") == 0 && has_value) {
+            char *endptr = nullptr;
+            opt.scale = std::strtod(argv[++i], &endptr);
+            if (endptr == argv[i] || *endptr != '\0' || !(opt.scale >= 0.0)) {
+                std::fprintf(stderr, "[controller] Invalid --scale value: %s\n", argv[i]);
+                return false;
+            }
+        } else if (std::strcmp(argv[i], "--continuous") == 0) {
+            opt.continuous = true;
+        } else {
+            std::fprintf(stderr,
+                         "Usage: %s [--delay-ms <ms>] | --continuous [--interval-ms <ms>] [--scale <x>]\n",
+                         argv[0]);
             return false;
         }
-        delay_ms = val;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Continuous mode (group integration)
+//
+// Twelve bulk smart meters, two per distribution feeder. Each reading is the
+// energy (kWh) a meter recorded over one simulated minute, so a 40 MW load
+// gives 40 * 1000 / 60 = 666.7 kWh per reading. The controller:
+//   * reads feeder states from Umair's /tmp/grid_dist_to_meter.fifo
+//   * sends 0 kWh for meters on SHED or ISOLATED feeders (curtailed load) and
+//     scales meters on UNDERSUPPLIED feeders by the share actually supplied
+//   * writes the readings into the unnamed pipe (-> meter_worker -> FIFO ->
+//     billing_worker), exactly like the one-shot mode
+//   * publishes "DEMAND <connected_mw> <trend_mw_per_min> <forecast_mw>" to
+//     Hamza's /tmp/grid_meter_to_gen.fifo every round
+//   * prints one "[controller] [Grid] ..." status line per round for the GUI
+// ---------------------------------------------------------------------------
+constexpr int kMeters = 12;
+constexpr int kFeeders = 6;
+
+struct FeederView {
+    char state[16] = "ENERGIZED";   // as reported by Distribution
+    double demand_mw = 0.0;
+    double alloc_mw = 0.0;
+};
+
+struct GridLink {
+    int dist_fd = -1;               // read end of dist_to_meter (non-blocking)
+    int gen_fd = -1;                // write end of meter_to_gen (non-blocking)
+    bool created_dist_fifo = false;
+    bool created_gen_fifo = false;
+    bool dist_seen = false;
+    std::string dist_pending;
+    FeederView feeders[kFeeders + 1];  // index 1..6
+};
+
+// Base load of each feeder in MW (same order as the Distribution module).
+constexpr double kFeederBaseMw[kFeeders + 1] = {0, 80, 60, 250, 200, 300, 220};
+// Tariff class per feeder ($/kWh): public/critical, residential, commercial, industrial.
+constexpr double kFeederRate[kFeeders + 1] = {0, 0.10, 0.10, 0.15, 0.18, 0.12, 0.15};
+
+int meter_feeder(int meter_index) { return meter_index / 2 + 1; }   // 0..11 -> 1..6
+int meter_id_of(int meter_index) { return 101 + meter_index; }
+
+bool make_fifo_if_missing(const char *path, bool &created) {
+    created = false;
+    if (mkfifo(path, 0666) == 0) {
+        created = true;
         return true;
     }
-    std::fprintf(stderr, "Usage: %s [--delay-ms <ms>]\n", argv[0]);
+    struct stat st {};
+    if (errno == EEXIST && lstat(path, &st) == 0 && S_ISFIFO(st.st_mode)) {
+        return true;
+    }
+    std::perror(path);
     return false;
+}
+
+bool grid_link_open(GridLink &g) {
+    if (!make_fifo_if_missing(GRID_DIST_TO_METER_FIFO, g.created_dist_fifo) ||
+        !make_fifo_if_missing(GRID_METER_TO_GEN_FIFO, g.created_gen_fifo)) {
+        return false;
+    }
+    // Reader side opened non-blocking first, so Umair's writer can connect.
+    g.dist_fd = open(GRID_DIST_TO_METER_FIFO, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (g.dist_fd == -1) {
+        std::perror("open dist_to_meter FIFO");
+        return false;
+    }
+    return true;
+}
+
+void grid_link_close(GridLink &g) {
+    if (g.dist_fd != -1) {
+        close_fd(g.dist_fd, "close dist_to_meter FIFO");
+        g.dist_fd = -1;
+    }
+    if (g.gen_fd != -1) {
+        close_fd(g.gen_fd, "close meter_to_gen FIFO");
+        g.gen_fd = -1;
+    }
+    // The writer owns a FIFO: we always created-or-own meter_to_gen.
+    if (g.created_gen_fifo && unlink(GRID_METER_TO_GEN_FIFO) == 0) {
+        std::printf("[controller] Removed FIFO %s\n", GRID_METER_TO_GEN_FIFO);
+    }
+    if (g.created_dist_fifo && unlink(GRID_DIST_TO_METER_FIFO) == 0) {
+        std::printf("[controller] Removed FIFO %s\n", GRID_DIST_TO_METER_FIFO);
+    }
+}
+
+// Drain Distribution's FIFO without blocking and update the feeder view.
+// Lines: "FEEDER <id> <state> <demand> <alloc> <prio> <critical>" and "DIST ...".
+void grid_link_read(GridLink &g) {
+    char buf[1024];
+    for (;;) {
+        ssize_t n = read(g.dist_fd, buf, sizeof(buf));
+        if (n > 0) {
+            g.dist_pending.append(buf, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n == 0 && g.dist_seen) {
+            // Umair's module closed its write end: reopen so a restarted
+            // Distribution module can connect again.
+            close_fd(g.dist_fd, "close dist_to_meter FIFO");
+            g.dist_fd = open(GRID_DIST_TO_METER_FIFO, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            g.dist_seen = false;
+            std::printf("[controller] Distribution feed closed\n");
+        }
+        break;   // n == 0 with no writer yet, or EAGAIN: nothing more now
+    }
+    std::size_t nl = 0;
+    while ((nl = g.dist_pending.find('\n')) != std::string::npos) {
+        std::string line = g.dist_pending.substr(0, nl);
+        g.dist_pending.erase(0, nl + 1);
+        int id = 0;
+        char state[16] = {0};
+        double demand = 0.0, alloc = 0.0;
+        if (std::sscanf(line.c_str(), "FEEDER %d %15s %lf %lf", &id, state, &demand, &alloc) == 4 &&
+            id >= 1 && id <= kFeeders) {
+            std::snprintf(g.feeders[id].state, sizeof(g.feeders[id].state), "%s", state);
+            g.feeders[id].demand_mw = demand;
+            g.feeders[id].alloc_mw = alloc;
+            if (!g.dist_seen) {
+                std::printf("[controller] Distribution feed connected\n");
+            }
+            g.dist_seen = true;
+        }
+    }
+}
+
+// Publish aggregated demand to Generators; never blocks.
+void grid_link_publish(GridLink &g, double demand, double trend, double forecast) {
+    if (g.gen_fd == -1) {
+        g.gen_fd = open(GRID_METER_TO_GEN_FIFO, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (g.gen_fd == -1) {
+            return;   // ENXIO: Hamza's reader is not open yet
+        }
+        std::printf("[controller] Generators module connected to %s\n", GRID_METER_TO_GEN_FIFO);
+    }
+    char line[128];
+    int len = std::snprintf(line, sizeof(line), "DEMAND %.1f %.1f %.1f\n", demand, trend, forecast);
+    if (write(g.gen_fd, line, static_cast<std::size_t>(len)) == -1 && errno == EPIPE) {
+        close_fd(g.gen_fd, "close meter_to_gen FIFO");
+        g.gen_fd = -1;
+        std::printf("[controller] Generators module disconnected\n");
+    }
+}
+
+// Runtime commands from stdin (the GUI writes "scale <x>"). Never blocks.
+void read_stdin_commands(bool &stdin_open, double &scale) {
+    if (!stdin_open) {
+        return;
+    }
+    struct pollfd p {STDIN_FILENO, POLLIN, 0};
+    if (poll(&p, 1, 0) <= 0) {
+        return;
+    }
+    char buf[128];
+    ssize_t n = read(STDIN_FILENO, buf, sizeof(buf) - 1);
+    if (n <= 0) {
+        stdin_open = false;   // EOF: no controlling GUI
+        return;
+    }
+    buf[n] = '\0';
+    double v = 0.0;
+    if (std::sscanf(buf, "scale %lf", &v) == 1 && v >= 0.0 && v <= 5.0) {
+        scale = v;
+        std::printf("[controller] Demand scale set to %.2f\n", scale);
+    }
+}
+
+// Continuous integrated mode. Returns false only on a real write error.
+bool run_continuous(int pipe_wr, const Options &opt, std::size_t &sent_count) {
+    GridLink g;
+    if (!grid_link_open(g)) {
+        grid_link_close(g);
+        return false;
+    }
+    std::printf("[controller] Continuous mode: %d meters on %d feeders, one round every %ld ms\n",
+                kMeters, kFeeders, opt.interval_ms);
+    std::fflush(stdout);
+
+    unsigned rng = static_cast<unsigned>(getpid()) * 2654435761U;
+    double scale = opt.scale;
+    bool stdin_open = true;
+    double prev_demand = -1.0, trend = 0.0;
+    bool ok = true;
+
+    for (long round = 1; g_shutdown_requested == 0; round++) {
+        read_stdin_commands(stdin_open, scale);
+        grid_link_read(g);
+
+        std::string batch;
+        double demand_all = 0.0, connected = 0.0, served = 0.0;
+        const double t = static_cast<double>(round) * static_cast<double>(opt.interval_ms) / 1000.0;
+        for (int m = 0; m < kMeters; m++) {
+            const int f = meter_feeder(m);
+            rng = rng * 1103515245U + 12345U;
+            const double noise = (static_cast<double>((rng >> 16) % 1000U) / 1000.0 - 0.5) * 0.06;
+            const double mw = scale * kFeederBaseMw[f] / 2.0 *
+                              (1.0 + 0.12 * std::sin(2.0 * M_PI * t / 60.0 + f * 1.3) + noise);
+            const FeederView &fv = g.feeders[f];
+            double share = 1.0;                          // fraction actually supplied
+            if (std::strcmp(fv.state, "SHED") == 0 || std::strcmp(fv.state, "ISOLATED") == 0) {
+                share = 0.0;
+            } else if (std::strcmp(fv.state, "UNDERSUPPLIED") == 0 && fv.demand_mw > 0.0) {
+                share = fv.alloc_mw / fv.demand_mw;
+            }
+            demand_all += mw;
+            if (share > 0.0 || std::strcmp(fv.state, "UNDERSUPPLIED") == 0) {
+                connected += mw;                         // still on the grid
+            }
+            served += mw * share;
+            char rec[64];
+            std::snprintf(rec, sizeof(rec), "%d,%.2f,%.2f\n", meter_id_of(m),
+                          mw * share * 1000.0 / 60.0, kFeederRate[f]);
+            batch += rec;
+        }
+
+        // One write per round; each line is a complete record.
+        if (!write_all(pipe_wr, batch.data(), batch.size(), &g_shutdown_requested)) {
+            if (!(g_shutdown_requested != 0 && errno == EINTR)) {
+                std::perror("controller write pipe");
+                ok = false;
+            }
+            break;
+        }
+        sent_count += kMeters;
+
+        // Trend in MW per simulated minute (one round = one simulated minute),
+        // smoothed; forecast five minutes ahead.
+        if (prev_demand >= 0.0) {
+            trend = 0.7 * trend + 0.3 * (connected - prev_demand);
+        }
+        prev_demand = connected;
+        const double forecast = std::max(0.0, connected + 5.0 * trend);
+        grid_link_publish(g, connected, trend, forecast);
+
+        std::string states;
+        for (int f = 1; f <= kFeeders; f++) {
+            states += (f > 1 ? "," : "");
+            states += g.feeders[f].state;
+        }
+        std::printf("[controller] [Grid] round=%ld demand=%.1f connected=%.1f served=%.1f "
+                    "curtailed=%.1f trend=%.1f forecast=%.1f scale=%.2f dist=%d gen=%d feeders=%s\n",
+                    round, demand_all, connected, served, demand_all - served, trend, forecast,
+                    scale, g.dist_seen ? 1 : 0, g.gen_fd != -1 ? 1 : 0, states.c_str());
+        std::fflush(stdout);
+
+        if (!sleep_interruptible_ms(opt.interval_ms)) {
+            break;
+        }
+    }
+    grid_link_close(g);
+    std::fflush(stdout);
+    return ok;
 }
 
 } // namespace
@@ -305,11 +616,12 @@ int main(int argc, char *argv[]) {
         return true;
     };
 
-    long delay_ms = 0;
-    if (!parse_delay_arg(argc, argv, delay_ms)) {
+    Options opt;
+    if (!parse_args(argc, argv, opt)) {
         restore_parent_sigmask();
         return 1;
     }
+    const long delay_ms = opt.delay_ms;
 
     std::printf("[controller] Starting Smart Meters & Billing pipeline\n");
     std::fflush(stdout);
@@ -343,6 +655,9 @@ int main(int argc, char *argv[]) {
         remove_fifo(created_fifo);
         return 1;
     }
+
+    // Flush before fork() so buffered output is neither lost nor printed twice.
+    std::fflush(stdout);
 
     std::string billing_exe = resolve_sibling_exe(argv[0], "billing_worker");
     std::string meter_exe = resolve_sibling_exe(argv[0], "meter_worker");
@@ -449,7 +764,13 @@ int main(int argc, char *argv[]) {
 
     bool write_ok = true;
     std::size_t sent_count = 0;
+    if (opt.continuous) {
+        write_ok = run_continuous(pipefd[1], opt, sent_count);
+    }
     for (const std::string &record : readings) {
+        if (opt.continuous) {
+            break;   // continuous mode generated its own readings
+        }
         if (g_shutdown_requested != 0) {
             break;
         }
@@ -469,7 +790,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (g_shutdown_requested != 0) {
+    if (g_shutdown_requested != 0 && opt.continuous) {
+        std::printf("[controller] SIGINT received; stopping after %zu readings\n", sent_count);
+        std::fflush(stdout);
+    } else if (g_shutdown_requested != 0) {
         std::printf("[controller] SIGINT received; stopping after %zu/%zu readings\n",
                     sent_count, readings.size());
         std::fflush(stdout);
