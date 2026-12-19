@@ -6,15 +6,18 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
 #include <pthread.h>
 #include <queue>
 #include <semaphore.h>
 #include <string>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
 
 constexpr std::size_t READER_STACK_SIZE_BYTES = 2U * 1024U * 1024U; // 2 MB
+constexpr long REPORT_INTERVAL_MS = 1000;   // detached reporter period
 
 // Signal-safe shutdown flag set only by the SIGINT handler.
 volatile sig_atomic_t g_shutdown_requested = 0;
@@ -52,6 +55,20 @@ struct BillingSharedState {
 
     int record_count = 0;
     double total_bill = 0.0;
+
+    // Per-customer billing summary (protected by totals_mutex).
+    struct CustomerTotals {
+        int readings = 0;
+        double kwh = 0.0;
+        double amount = 0.0;
+    };
+    std::map<int, CustomerTotals> customers;
+
+    // Detached reporter thread (M4: detached-state attribute). It cannot be
+    // joined, so it posts reporter_exited when it leaves; main() waits on that
+    // before destroying totals_mutex.
+    std::atomic<bool> reporter_stop{false};
+    sem_t reporter_exited;
 };
 
 void print_pthread_error(const char *context, int err) {
@@ -319,6 +336,10 @@ void *billing_processor_thread(void *arg) {
 
         state->total_bill += bill;
         state->record_count++;
+        BillingSharedState::CustomerTotals &cust = state->customers[rec.meter_id];
+        cust.readings++;
+        cust.kwh += rec.consumption_kwh;
+        cust.amount += bill;
 
         rc = pthread_mutex_unlock(&state->totals_mutex);
         if (rc != 0) {
@@ -329,6 +350,7 @@ void *billing_processor_thread(void *arg) {
 
         std::printf("[billing_worker] Meter %d | Consumption: %.2f kWh | Rate: $%.2f/kWh | Bill: $%.2f\n",
                     rec.meter_id, rec.consumption_kwh, rec.rate_per_kwh, bill);
+        std::fflush(stdout);
     }
 
     int final_count = 0;
@@ -356,9 +378,74 @@ void *billing_processor_thread(void *arg) {
     return nullptr;
 }
 
+// Print running totals and the per-customer billing summary (copied under
+// totals_mutex, printed outside it).
+void print_customer_summary(BillingSharedState &state, const char *tag) {
+    int count = 0;
+    double total = 0.0;
+    std::map<int, BillingSharedState::CustomerTotals> copy;
+    int rc = pthread_mutex_lock(&state.totals_mutex);
+    if (rc != 0) {
+        print_pthread_error("pthread_mutex_lock(totals_mutex reporter)", rc);
+        return;
+    }
+    count = state.record_count;
+    total = state.total_bill;
+    copy = state.customers;
+    pthread_mutex_unlock(&state.totals_mutex);
+
+    std::printf("[billing_worker] [%s] records=%d customers=%zu total=$%.2f\n",
+                tag, count, copy.size(), total);
+    for (const auto &kv : copy) {
+        std::printf("[billing_worker] [Customer] Meter %d | readings %d | %.2f kWh | $%.2f\n",
+                    kv.first, kv.second.readings, kv.second.kwh, kv.second.amount);
+    }
+    std::fflush(stdout);
+}
+
+// Thread 3 (Billing Reporter), created DETACHED:
+// every REPORT_INTERVAL_MS prints the running totals and per-customer summary,
+// then prints the final customer billing summary when asked to stop.
+void *billing_reporter_thread(void *arg) {
+    auto *state = static_cast<BillingSharedState *>(arg);
+    long waited_ms = 0;
+    while (!state->reporter_stop.load(std::memory_order_acquire)) {
+        struct timespec ts {0, 100L * 1000000L};   // check stop flag every 100 ms
+        nanosleep(&ts, nullptr);
+        waited_ms += 100;
+        if (waited_ms >= REPORT_INTERVAL_MS) {
+            waited_ms = 0;
+            print_customer_summary(*state, "Totals");
+        }
+    }
+    print_customer_summary(*state, "Final customer summary");
+    sem_post(&state->reporter_exited);   // last action: main may now clean up
+    return nullptr;
+}
+
+// Stop the detached reporter and wait (bounded) until it has left.
+bool stop_reporter(BillingSharedState &state) {
+    state.reporter_stop.store(true, std::memory_order_release);
+    struct timespec dl {};
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 3;
+    while (sem_timedwait(&state.reporter_exited, &dl) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        std::perror("[billing_worker] sem_timedwait(reporter_exited)");
+        return false;
+    }
+    return true;
+}
+
 bool destroy_sync_objects(BillingSharedState &state) {
     bool ok = true;
 
+    if (sem_destroy(&state.reporter_exited) == -1) {
+        std::perror("[billing_worker] sem_destroy(reporter_exited)");
+        ok = false;
+    }
     if (sem_destroy(&state.items_sem) == -1) {
         std::perror("[billing_worker] sem_destroy");
         ok = false;
@@ -426,12 +513,40 @@ int main() {
         pthread_mutex_destroy(&state.queue_mutex);
         return 1;
     }
+    if (sem_init(&state.reporter_exited, 0, 0) == -1) {
+        std::perror("[billing_worker] sem_init(reporter_exited)");
+        sem_destroy(&state.items_sem);
+        pthread_mutex_destroy(&state.totals_mutex);
+        pthread_mutex_destroy(&state.queue_mutex);
+        return 1;
+    }
+
+    // Thread 3: billing reporter with the DETACHED-state attribute.
+    pthread_attr_t detached_attr;
+    rc = pthread_attr_init(&detached_attr);
+    if (rc == 0) {
+        rc = pthread_attr_setdetachstate(&detached_attr, PTHREAD_CREATE_DETACHED);
+    }
+    pthread_t reporter_tid {};
+    if (rc == 0) {
+        rc = pthread_create(&reporter_tid, &detached_attr, billing_reporter_thread, &state);
+    }
+    pthread_attr_destroy(&detached_attr);
+    if (rc != 0) {
+        print_pthread_error("pthread_create(billing_reporter, detached)", rc);
+        sem_destroy(&state.reporter_exited);
+        sem_destroy(&state.items_sem);
+        pthread_mutex_destroy(&state.totals_mutex);
+        pthread_mutex_destroy(&state.queue_mutex);
+        return 1;
+    }
 
     // Configure non-default 2 MB stack size attribute for meter_reader_thread.
     pthread_attr_t reader_attr;
     rc = pthread_attr_init(&reader_attr);
     if (rc != 0) {
         print_pthread_error("pthread_attr_init", rc);
+        stop_reporter(state);
         destroy_sync_objects(state);
         return 1;
     }
@@ -440,6 +555,7 @@ int main() {
     if (rc != 0) {
         print_pthread_error("pthread_attr_setstacksize", rc);
         pthread_attr_destroy(&reader_attr);
+        stop_reporter(state);
         destroy_sync_objects(state);
         return 1;
     }
@@ -451,6 +567,7 @@ int main() {
     if (rc != 0) {
         print_pthread_error("pthread_create(billing_processor)", rc);
         pthread_attr_destroy(&reader_attr);
+        stop_reporter(state);
         destroy_sync_objects(state);
         return 1;
     }
@@ -484,6 +601,7 @@ int main() {
                          "[billing_worker] Skipping sync object destruction because processor join failed\n");
             return 1;
         }
+        stop_reporter(state);
         destroy_sync_objects(state);
         return 1;
     }
@@ -518,7 +636,10 @@ int main() {
         return 1;
     }
 
-    bool sync_destroyed = destroy_sync_objects(state);
+    // Both joinable threads are done: stop the detached reporter (it prints the
+    // final per-customer summary) and wait for it before destroying the mutex.
+    bool reporter_ok = stop_reporter(state);
+    bool sync_destroyed = reporter_ok && destroy_sync_objects(state);
 
     if (attr_destroy_rc != 0 || !sync_destroyed ||
         state.sem_fatal.load(std::memory_order_acquire) ||
