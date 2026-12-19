@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,19 @@
 // Named FIFO path shared between meter_worker (writer) and billing_worker (reader).
 constexpr const char *GRID_METER_FIFO = "/tmp/grid_meters.fifo";
 
+// Inter-module FIFOs (group integration, see README):
+//   Distribution (Umair) -> Smart Meters: feeder states, allocated supply.
+//   Smart Meters (Fahad) -> Generators (Hamza): aggregated demand, trend, forecast.
+// The writer of a FIFO owns it: meter_controller unlinks GRID_METER_TO_GEN_FIFO,
+// and unlinks GRID_DIST_TO_METER_FIFO only if this run had to create it.
+constexpr const char *GRID_DIST_TO_METER_FIFO = "/tmp/grid_dist_to_meter.fifo";
+constexpr const char *GRID_METER_TO_GEN_FIFO = "/tmp/grid_meter_to_gen.fifo";
+
+// Distinct meter_worker exit status when SIGINT arrives before opening the FIFO.
+// Tells meter_controller that no FIFO writer ever connected, so billing_worker
+// may be blocked in open(O_RDONLY) and needs SIGINT to unblock cleanly.
+constexpr int METER_EXIT_SIGINT_BEFORE_FIFO_OPEN = 2;
+
 // Parsed representation of a meter reading record:
 //   meter_id,consumption_kwh,rate_per_kwh
 struct MeterRecord {
@@ -23,12 +37,21 @@ struct MeterRecord {
 };
 
 // Write all `len` bytes from `buf` to `fd`, handling partial writes and EINTR.
-inline bool write_all(int fd, const char *buf, std::size_t len) {
+// If `stop_flag` becomes non-zero, abort promptly with EINTR instead of retrying.
+inline bool write_all(int fd, const char *buf, std::size_t len,
+                      const volatile sig_atomic_t *stop_flag = nullptr) {
     std::size_t total_written = 0;
     while (total_written < len) {
+        if (stop_flag != nullptr && *stop_flag != 0) {
+            errno = EINTR;
+            return false;
+        }
         ssize_t n = write(fd, buf + total_written, len - total_written);
         if (n < 0) {
             if (errno == EINTR) {
+                if (stop_flag != nullptr && *stop_flag != 0) {
+                    return false;
+                }
                 continue;
             }
             return false;
