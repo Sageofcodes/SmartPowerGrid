@@ -1,0 +1,7 @@
+bin/
+gui/Makefile
+gui/*.o
+gui/moc_*
+gui/.qmake.stash
+gui/distribution_gui
+gui/feeder_worker
